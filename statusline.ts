@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Catppuccin Mocha statusline for Claude Code.
 //
-// Render mode (default): reads the statusline JSON from stdin and prints two lines.
+// Render mode (default): reads the statusline JSON from stdin and prints one line.
 // Recompute mode (--recompute): scans ~/.claude/projects/**/*.jsonl and caches
 // token throughput for the last hour / last 7 days. Spawned in the background
 // from render mode whenever the cache is stale, so rendering never blocks.
@@ -34,7 +34,7 @@ const SEP = fg(SURFACE, " │ ");
 const severity = (pct: number) =>
   pct < 50 ? GREEN : pct < 75 ? YELLOW : pct < 90 ? PEACH : RED;
 
-const meter = (pct: number, cells = 10) => {
+const meter = (pct: number, cells = 5) => {
   const filled = Math.min(cells, Math.round((pct / 100) * cells));
   return fg(severity(pct), "▰".repeat(filled)) + fg(SURFACE, "▱".repeat(cells - filled));
 };
@@ -45,13 +45,13 @@ const fmtTokens = (n: number) =>
 const fmtClock = (epochSec: number) =>
   new Date(epochSec * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 
-// "in 1h21m" when the reset is near, "Fri 18:00" when it's on another day.
+// "1h21m" when the reset is near, "Fri 18:00" when it's on another day.
 const fmtReset = (epochSec: number) => {
   const ms = epochSec * 1000 - Date.now();
   const m = Math.max(0, Math.round(ms / 60_000));
-  if (m < 60) return `in ${m}m`;
+  if (m < 60) return `${m}m`;
   if (m < 24 * 60 && new Date(epochSec * 1000).getDate() === new Date().getDate())
-    return `in ${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
+    return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
   const day = new Date(epochSec * 1000).toLocaleDateString([], { weekday: "short" });
   return `${day} ${fmtClock(epochSec)}`;
 };
@@ -142,25 +142,6 @@ function gitSegment(dir: string): string {
   return `${fg(GREEN, `⎇ ${branch}`)} ${state}`;
 }
 
-// --- Prompt-cache countdown (transcript mtime vs cache TTL) ---
-
-async function cacheSegment(transcriptPath: string | undefined, label: (s: string) => string): Promise<string> {
-  if (!transcriptPath) return "";
-  let st;
-  try { st = statSync(transcriptPath); } catch { return ""; }
-  let ttlMs = 5 * 60_000;
-  try {
-    // Detect a 1h-TTL cache from the tail of the transcript.
-    const tail = await Bun.file(transcriptPath).slice(Math.max(0, st.size - 65_536), st.size).text();
-    if ([...tail.matchAll(/"ephemeral_1h_input_tokens":\s*(\d+)/g)].some((m) => +m[1] > 0)) ttlMs = 60 * 60_000;
-  } catch { /* keep 5m default */ }
-  const left = ttlMs - (Date.now() - st.mtimeMs);
-  if (left <= 0) return `${label("cache")} ${fg(OVERLAY, "cold")}`;
-  const m = Math.floor(left / 60_000), s = Math.floor((left % 60_000) / 1000);
-  const txt = m >= 10 ? `${m}m` : `${m}m${String(s).padStart(2, "0")}s`;
-  return `${label("cache")} ${fg(left < 60_000 ? PEACH : TEAL, `⏳${txt}`)}`;
-}
-
 // --- Main ---
 
 if (process.argv.includes("--recompute")) {
@@ -205,12 +186,14 @@ function project(key: "h" | "w", pct: number, resetsAt: number | undefined, look
   return proj > Math.round(pct) ? proj : null;
 }
 
-// --- Line 1: model + limit/context gauges, each titled with a bar meter ---
+// --- Model + limit/context gauges, each titled with a bar meter ---
 const line1: string[] = [];
 
-let modelSeg = fg(MAUVE, `✦ ${input.model?.display_name ?? "Claude"}`);
+const modelName = input.model?.display_name ?? input.model?.id ?? "unknown model";
+let modelSeg = fg(MAUVE, `✦ ${modelName}`);
+const EFFORT_ABBR: Record<string, string> = { low: "L", medium: "M", high: "H", xhigh: "XH", max: "MX", ultra: "U" };
 const effort = input.effort?.level;
-if (effort) modelSeg += `${fg(SURFACE, " · ")}${fg(PINK, effort)}`;
+if (effort) modelSeg += `${fg(SURFACE, " · ")}${fg(PINK, EFFORT_ABBR[effort] ?? effort)}`;
 line1.push(modelSeg);
 
 const gauge = (label: string, pct: number | null | undefined, proj: number | null, extra = "") =>
@@ -219,15 +202,15 @@ const gauge = (label: string, pct: number | null | undefined, proj: number | nul
     : `${title(label)} ${meter(pct)} ${fg(severity(pct), `${Math.round(pct)}%`)}` +
       (proj != null ? ` ${fg(severity(proj), `→${proj}%`)}` : "") + extra;
 
-line1.push(gauge("5h limit", fiveH?.used_percentage,
+line1.push(gauge("5h", fiveH?.used_percentage,
   fiveH?.used_percentage != null ? project("h", fiveH.used_percentage, fiveH.resets_at, 45 * 60_000, 5 * 60_000) : null,
-  fiveH?.resets_at ? fg(OVERLAY, ` resets ${fmtReset(fiveH.resets_at)}`) : ""));
+  fiveH?.resets_at ? fg(OVERLAY, ` ${fmtReset(fiveH.resets_at)}`) : ""));
 
-line1.push(gauge("weekly", sevenD?.used_percentage,
+line1.push(gauge("wk", sevenD?.used_percentage,
   sevenD?.used_percentage != null ? project("w", sevenD.used_percentage, sevenD.resets_at, 6 * 3_600_000, 30 * 60_000) : null,
-  sevenD?.resets_at ? fg(OVERLAY, ` resets ${fmtReset(sevenD.resets_at)}`) : ""));
+  sevenD?.resets_at ? fg(OVERLAY, ` ${fmtReset(sevenD.resets_at)}`) : ""));
 
-line1.push(gauge("context", input.context_window?.used_percentage, null));
+line1.push(gauge("ctx", input.context_window?.used_percentage, null));
 
 // Conditional session-state indicators (usually invisible).
 const vim = input.vim?.mode;
@@ -237,7 +220,7 @@ if (agentName) line1.push(fg(PEACH, `⌖ ${agentName}`));
 const styleName = input.output_style?.name;
 if (styleName && styleName !== "default") line1.push(`${title("style")} ${fg(LAVENDER, styleName)}`);
 
-// --- Line 2: burn rate + cache + session stats + location ---
+// --- Burn rate + cache + session stats + location ---
 const line2: string[] = [];
 
 const usage = readUsage();
@@ -245,25 +228,26 @@ if (!usage || nowMs - usage.ts > CACHE_TTL_MS) kickRecompute();
 if (usage) {
   const perMin = Math.round(usage.hour / 60);
   const burnCol = perMin < 2000 ? GREEN : perMin < 5000 ? YELLOW : RED;
-  line2.push(`${title("tokens")} ${fg(burnCol, `🔥${fmtTokens(perMin)}/m`)}${fg(SURFACE, " · ")}${fg(SKY, `${fmtTokens(usage.week)}/wk`)}`);
+  line2.push(`${title("tkn")} ${fg(burnCol, `${fmtTokens(perMin)}/m`)}${SEP}${fg(SKY, `${fmtTokens(usage.week)}/wk`)}`);
 } else {
-  line2.push(`${title("tokens")} ${fg(OVERLAY, "…")}`);
+  line2.push(`${title("tkn")} ${fg(OVERLAY, "…")}`);
 }
 
-const cacheSeg = await cacheSegment(input.transcript_path, title);
-if (cacheSeg) line2.push(cacheSeg);
+// Tokens the last request read from or wrote to the prompt cache.
+const cu = input.context_window?.current_usage;
+const cachedTokens = (cu?.cache_read_input_tokens ?? 0) + (cu?.cache_creation_input_tokens ?? 0);
+if (cachedTokens) line2.push(`${title("cache")} ${fg(SKY, fmtTokens(cachedTokens))}`);
 
 const added = input.cost?.total_lines_added ?? 0;
 const removed = input.cost?.total_lines_removed ?? 0;
-if (added || removed) line2.push(`${title("diff")} ${fg(GREEN, `+${added}`)} ${fg(RED, `-${removed}`)}`);
+if (added || removed) line2.push(`${fg(GREEN, `+${added}`)} ${fg(RED, `-${removed}`)}`);
 
 const dur = input.cost?.total_duration_ms;
-if (dur) line2.push(`${title("session")} ${fg(PINK, fmtDuration(dur))}`);
+if (dur) line2.push(fg(PINK, fmtDuration(dur)));
 
 const rawDir = input.workspace?.current_dir ?? process.cwd();
 const dir = rawDir.startsWith(HOME) ? "~" + rawDir.slice(HOME.length) : rawDir;
 const git = gitSegment(rawDir);
 line2.push(git ? `${fg(BLUE, dir)} ${git}` : fg(BLUE, dir));
 
-console.log(line1.join(SEP));
-console.log(line2.join(SEP));
+console.log([...line1, ...line2].join(SEP));
